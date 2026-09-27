@@ -754,3 +754,125 @@ CREATE TABLE download_history (
 **Last Updated**: 2025-11-07 (Session: claude/add-download-progress-bar-011CUsC4Kdw1m1yxqpX5x1oG)
 
 **Maintenance Note**: When making significant architectural changes, please update this document to help future agents understand the codebase.
+
+
+## Download Quality Preview
+
+`backend/src/services/downloadService.ts` uses Plex Download Queue API with a
+separate authenticated client per job. `routes/downloads.ts` exposes preparation,
+polling, cancellation and a session-bound, one-use POST download ticket. Never
+fall back to original media or an admin Plex token for a shared user. Converted
+files stream through the native browser downloader; original paths are unchanged.
+See `DOWNLOAD-QUALITY.md` for lifecycle limits and the operator-reported NAS pilot.
+Run `cd backend && npm test` and the frontend build before committing.
+PMS profile names resolve to case-sensitive filenames on Linux: send `Generic`,
+not `generic`. Static MP4 decisions on PMS 1.43 may omit `protocol`; reject a
+conflicting explicit protocol while retaining container, codec, size and bitrate
+checks. `backend/test/fixtures/pms-1.43-static-decision.json` contains an actual
+decision captured from a generated UHD clip, without source library metadata.
+Queue `status: error` still means failure when a decision says `Conversion OK`
+(general 1001 with no transcode refusal). Report a file-creation failure and
+include the UTC observation time plus queue/item ids for Plex log correlation.
+Do not treat intentional `directPlay=0` as the cause or serve media in this state.
+Plex logs from the authenticated server are required to diagnose this case.
+
+Preparation snapshots expose `stage` and nullable `progress` from each owned
+queue item's `TranscodeSession.progress` (also accepting `transcode`). Never
+query global Plex sessions for this. Season progress is duration-weighted when
+all durations are known, otherwise equally weighted; missing active progress
+stays null. Only verified ready/sending jobs report 100%. The UI animates unknown
+progress, shows elapsed time, and hands transfer progress to the native browser.
+
+## Plex connection and app download permissions
+
+The quality preview now uses `PlexAuthFlows` with a persistent installation client
+id and five-minute flow handles. Owner setup is bound to the local admin session.
+Plex users are keyed by the authenticated `/api/v2/user` id (`plex:<id>`), never a
+PIN id; old Plex-user sessions are invalidated once. `/auth/me` must not expose
+Plex tokens. Shared users must have access to the exact configured server.
+
+`downloadPolicy.ts` stores defaults and per-user overrides in settings, bound to
+the configured server id. `/api/permissions` is admin-only; `/me` returns the
+caller's effective policy. Enforce rules on ALL original and converted routes,
+including ZIPs and again before handing out prepared media. These rules restrict
+downloads, not Plex library visibility. Do not cache `/api/` in the service worker.
+Plex failures expose only whitelisted, redacted decision text and codes.
+
+Plex popup isolation: never use `window.closed` to end authorization polling.
+COOP can detach the popup reference while the real tab stays open. Closing the
+popup is best-effort and must not discard successful backend authorization.
+Run `cd frontend && npm test` for the page-handler regression tests; Docker runs
+them before the frontend build.
+
+Plex address selection: the owner explicitly selects an advertised Local/Remote/
+Relay URL or enters a custom URL. Test and save only that URL; never silently
+fall back to another connection. `plexConnection.ts` handles identity/library
+checks and safe error classification. Retain failed flows for address retries.
+Custom URLs must identify the expected server before a token is sent; only exact
+advertised connections may retry a denied identity request with authentication.
+
+Native file downloads must bypass the service worker by returning from the fetch
+handler without calling respondWith. A network-only respondWith(fetch(request))
+still intercepts the attachment navigation. Keep all APIs and non-GET requests
+out of both worker interception and caching. Bump the worker cache version when
+changing this behavior. Transfer logs use only job id, fixed stages, numeric
+statuses, byte counts and bounded error codes; never serialize Axios errors.
+
+Ready conversions now remain in their owned Plex queues for six hours from first
+readiness. Transfer finish/disconnect releases only the attempt's AbortController;
+never call cancel() on a normal file response close. An attempt-scoped finalizer
+cannot alter a newer retry. create() deduplicates by owner/server/request and
+reuses unexpired jobs; checks refresh access, source/stream signatures and queue
+availability. Seasons capture full episode metadata for stable signatures.
+Reservation/eviction is serialized, capped at two jobs per owner/eight total, and
+only idle entries can be evicted. Expiry skips live transfers and finishes cleanup
+afterward. Retry does not extend retention. Cache metadata is in memory; shutdown
+still removes Plex items. The UI keeps ready jobs on dismissal/unmount and uses a
+new POST ticket for Retry download; native byte-range resume is not implemented.
+
+## Personal downloads page
+
+`/downloads` is available to every authenticated account. GET `/api/downloads`
+lists only the caller's jobs on the configured server, refreshes preparation and
+checks ready-file availability. Snapshots include display title, ratingKey and
+creation time, never clients/tokens or internal queue data. File transfer still
+rechecks current Plex access, policy and source signatures. Do not share caches
+or history across accounts; the existing admin global history stays separate.
+
+Closing/refreshing the page stops local polling without cancelling preparation.
+Only explicit task cancellation removes it. The provider is keyed by session so
+account changes discard local notifications. `nativeDownload.ts` supplies the
+same fresh-ticket POST action to the page and floating cards. The page polls at
+five-second intervals, stops on unmount, and loads history independently of Plex.
+
+SQLite download_logs add nullable quality and transfer_status via additive
+migration. Legacy rows are `recorded`, original routes log `requested`, and
+converted routes log `transferred` only after pipeline completion. None proves a
+browser disk save. Own history supports bounded limit, offset and literal title
+search. History persists in the existing database volume; job/cache metadata
+remains in memory and is lost on app restart.
+
+## Audio and subtitle selection
+
+Video and season download buttons open DownloadOptionsDialog with quality,
+audio and subtitle selectors. GET `/api/downloads/options` is authenticated and
+read-only, validates the requested quality/part against current policy, and loads
+full episode metadata for seasons. Single files use scoped stream ids; seasons
+offer only unambiguous descriptions common to every first-version episode.
+Multi-part season episodes require selecting individual files instead.
+
+Explicit choices use the documented PUT `/library/parts/{partId}` with the caller's
+token and allParts=0, then verify selection through fresh metadata before queueing.
+This intentionally updates that user's Plex item preferences; the dialog explains
+it. None sets subtitleStreamID=0 and subtitles=none. Converted output remains
+single-audio MP4 with burned subtitles, not a multi-track archive. No extra GPU or
+media mount is required. Original downloads keep embedded tracks unchanged.
+
+Creations serialize per owner/server. Overlapping queued/preparing items cannot
+have their selections changed by another app request. Other users stay isolated.
+Decision checks require explicit audio ids and subtitle burn/absence evidence,
+both on readiness and before serving. Do not silently accept a different track.
+Cache keys include choices; explicit fields ignore mutable Plex selected flags
+in source signatures, while keeping source/stream identity checks. Cached hits
+do not reapply preferences. Labels are included in snapshots, filenames and new
+history columns; old history rows retain null labels.

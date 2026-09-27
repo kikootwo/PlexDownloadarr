@@ -7,9 +7,11 @@ import { Login } from './pages/Login';
 import { Dashboard } from './pages/Dashboard';
 import { LibraryView } from './pages/LibraryView';
 import { MediaDetail } from './pages/MediaDetail';
+import { Permissions } from './pages/Permissions';
 import { Settings } from './pages/Settings';
 import { SearchResults } from './pages/SearchResults';
 import { DownloadHistory } from './pages/DownloadHistory';
+import { Downloads } from './pages/Downloads';
 import { Logs } from './pages/Logs';
 import { DownloadProvider } from './contexts/DownloadContext';
 import { DownloadManager } from './components/DownloadManager';
@@ -59,7 +61,7 @@ const App: React.FC = () => {
   }
 
   return (
-    <DownloadProvider>
+    <DownloadProvider key={token || 'signed-out'}>
       <BrowserRouter>
         <DownloadManager />
         <Routes>
@@ -112,6 +114,10 @@ const App: React.FC = () => {
               }
             />
             <Route
+              path="/downloads"
+              element={<ProtectedRoute><Downloads /></ProtectedRoute>}
+            />
+            <Route
               path="/admin/download-history"
               element={
                 <ProtectedRoute>
@@ -127,6 +133,7 @@ const App: React.FC = () => {
                 </ProtectedRoute>
               }
             />
+            <Route path="/admin/permissions" element={<ProtectedRoute><Permissions /></ProtectedRoute>} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </>
         )}

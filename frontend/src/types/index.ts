@@ -17,6 +17,7 @@ export interface Library {
 }
 
 export interface MediaItem {
+  librarySectionID?: string;
   ratingKey: string;
   key: string;
   title: string;
@@ -64,6 +65,7 @@ export interface Part {
 }
 
 export interface PlexPin {
+  flowId: string;
   id: number;
   code: string;
   url: string;
@@ -74,4 +76,64 @@ export interface Settings {
   hasPlexToken: boolean;
   plexMachineId?: string;
   plexServerName?: string;
+}
+
+export type DownloadQuality = 'original' | '720p-2' | '720p-4' | '1080p-8';
+export interface StreamSelection { audio?: string; subtitle?: string }
+export interface DownloadChoice extends StreamSelection { quality: DownloadQuality }
+export interface DownloadStreamOptions {
+  audio: { id: string; label: string }[];
+  subtitle: { id: string; label: string }[];
+  season: boolean;
+  fileCount: number;
+}
+export type PreparationStage = 'deciding' | 'waiting' | 'processing' | 'finalizing' | 'ready';
+export interface PreparedDownload {
+  id: string;
+  title: string;
+  ratingKey: string;
+  createdAt: number;
+  season: boolean;
+  filename: string;
+  quality: Exclude<DownloadQuality, 'original'>;
+  state: 'preparing' | 'ready' | 'sending' | 'error';
+  readyCount: number;
+  fileCount: number;
+  stage: PreparationStage;
+  progress: number | null;
+  error?: string;
+  expiresAt: number;
+  reused?: boolean;
+  audioLabel?: string;
+  subtitleLabel?: string;
+}
+
+export interface DownloadHistoryEntry {
+  id: string;
+  media_key: string;
+  media_title: string;
+  file_size: number | null;
+  downloaded_at: number;
+  quality: DownloadQuality | null;
+  transfer_status: 'recorded' | 'requested' | 'transferred';
+  audio_selection?: string | null;
+  subtitle_selection?: string | null;
+}
+
+export interface PlexServerChoice {
+  id: string;
+  name: string;
+  connections: { url: string; local: boolean; relay?: boolean }[];
+}
+export interface DownloadPolicy {
+  enabled: boolean;
+  libraries: string[] | null;
+  qualities: DownloadQuality[];
+  serverId: string;
+}
+export interface PermissionUser {
+  id: string;
+  username: string;
+  custom: boolean;
+  policy: DownloadPolicy;
 }

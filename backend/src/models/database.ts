@@ -1,4 +1,5 @@
 import Database from 'better-sqlite3';
+import { randomBytes, randomUUID } from 'crypto';
 import path from 'path';
 import fs from 'fs';
 import { logger } from '../utils/logger';
@@ -140,6 +141,22 @@ export class DatabaseService {
       )
     `);
 
+    // Keep old rows without inventing a quality or a successful transfer status.
+    const logColumns = this.db.prepare("PRAGMA table_info('download_logs')").all() as { name: string }[];
+    if (!logColumns.some(column => column.name === 'quality')) this.db.exec('ALTER TABLE download_logs ADD COLUMN quality TEXT');
+    if (!logColumns.some(column => column.name === 'transfer_status')) {
+      this.db.exec("ALTER TABLE download_logs ADD COLUMN transfer_status TEXT NOT NULL DEFAULT 'recorded'");
+    }
+    if (!logColumns.some(column => column.name === 'audio_selection')) this.db.exec('ALTER TABLE download_logs ADD COLUMN audio_selection TEXT');
+    if (!logColumns.some(column => column.name === 'subtitle_selection')) this.db.exec('ALTER TABLE download_logs ADD COLUMN subtitle_selection TEXT');
+    this.db.exec('CREATE INDEX IF NOT EXISTS download_logs_user_date ON download_logs(user_id, downloaded_at DESC)');
+
+    // Old versions used PIN ids as account ids. Keep history, but require those
+    // legacy sessions to sign in again with a stable, verified Plex identity.
+    if (!this.getSetting('plex_identity_version')) {
+      this.db.exec('DELETE FROM sessions WHERE user_id IN (SELECT id FROM plex_users)');
+      this.setSetting('plex_identity_version', '2');
+    }
     logger.info('Database tables initialized');
   }
 
@@ -225,6 +242,14 @@ export class DatabaseService {
     return row ? this.mapPlexUser(row) : undefined;
   }
 
+  listPlexUsers(): User[] {
+    return (this.db.prepare("SELECT * FROM plex_users WHERE plex_id LIKE 'plex:%' ORDER BY username").all() as any[]).map(row => this.mapPlexUser(row));
+  }
+
+  invalidatePlexSessions(): void {
+    this.db.exec('DELETE FROM sessions WHERE user_id IN (SELECT id FROM plex_users)');
+  }
+
   // Session operations
   createSession(userId: string, expiresIn: number = 24 * 60 * 60 * 1000): Session {
     const id = this.generateId();
@@ -278,23 +303,25 @@ export class DatabaseService {
   }
 
   // Download logs
-  logDownload(userId: string, mediaTitle: string, mediaKey: string, fileSize?: number): void {
+  logDownload(userId: string, mediaTitle: string, mediaKey: string, fileSize?: number,
+    details: { quality: string; status: 'requested' | 'transferred'; audio?: string; subtitle?: string } = { quality: 'original', status: 'requested' }): void {
     const id = this.generateId();
     const stmt = this.db.prepare(`
-      INSERT INTO download_logs (id, user_id, media_title, media_key, file_size, downloaded_at)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO download_logs (id, user_id, media_title, media_key, file_size, downloaded_at, quality, transfer_status, audio_selection, subtitle_selection)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    stmt.run(id, userId, mediaTitle, mediaKey, fileSize, Date.now());
+    stmt.run(id, userId, mediaTitle, mediaKey, fileSize, Date.now(), details.quality, details.status, details.audio, details.subtitle);
   }
 
-  getDownloadHistory(userId: string, limit: number = 50): any[] {
+  getDownloadHistory(userId: string, limit: number = 50, offset: number = 0, search: string = ''): any[] {
     const stmt = this.db.prepare(`
       SELECT * FROM download_logs
-      WHERE user_id = ?
-      ORDER BY downloaded_at DESC
-      LIMIT ?
+      WHERE user_id = ? AND media_title LIKE ? ESCAPE '\\'
+      ORDER BY downloaded_at DESC, id DESC
+      LIMIT ? OFFSET ?
     `);
-    return stmt.all(userId, limit) as any[];
+    const pattern = '%' + search.replace(/[\\%_]/g, '\\$&') + '%';
+    return stmt.all(userId, pattern, limit, offset) as any[];
   }
 
   getAllDownloadHistory(limit: number = 100): any[] {
@@ -361,11 +388,11 @@ export class DatabaseService {
   }
 
   private generateId(): string {
-    return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+    return randomUUID();
   }
 
   private generateToken(): string {
-    return `${Math.random().toString(36).substr(2)}${Math.random().toString(36).substr(2)}${Date.now().toString(36)}`;
+    return randomBytes(32).toString('hex');
   }
 
   close(): void {

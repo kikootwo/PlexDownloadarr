@@ -1,3 +1,4 @@
+import { DownloadQuality, PreparedDownload, DownloadHistoryEntry, DownloadPolicy, PermissionUser, PlexServerChoice, StreamSelection, DownloadStreamOptions } from '../types';
 import axios, { AxiosInstance } from 'axios';
 import {
   User,
@@ -65,9 +66,9 @@ class ApiClient {
     return response.data;
   }
 
-  async authenticatePlexPin(pinId: number): Promise<AuthResponse> {
-    const response = await this.client.post<AuthResponse>('/auth/plex/authenticate', { pinId });
-    return response.data;
+  async authenticatePlexPin(flowId: string): Promise<AuthResponse | null> {
+    const response = await this.client.post('/auth/plex/authenticate', { flowId });
+    return response.status === 202 ? null : response.data;
   }
 
   async getCurrentUser(): Promise<User> {
@@ -85,6 +86,26 @@ class ApiClient {
       currentPassword,
       newPassword,
     });
+  }
+
+  async connectPlexOwner(): Promise<PlexPin> {
+    return (await this.client.post('/settings/plex/connect')).data;
+  }
+  async getPlexOwnerServers(flowId: string): Promise<PlexServerChoice[] | null> {
+    const response = await this.client.post('/settings/plex/servers', { flowId });
+    return response.status === 202 ? null : response.data.servers;
+  }
+  async selectPlexServer(flowId: string, serverId: string, url: string): Promise<void> {
+    await this.client.post('/settings/plex/select', { flowId, serverId, url });
+  }
+  async getMyDownloadPolicy(): Promise<DownloadPolicy> {
+    return (await this.client.get('/permissions/me')).data;
+  }
+  async getPermissions(): Promise<{ defaultPolicy: DownloadPolicy; users: PermissionUser[] }> {
+    return (await this.client.get('/permissions')).data;
+  }
+  async saveDownloadPolicy(id: string, policy: DownloadPolicy | { inherit: true }): Promise<void> {
+    await this.client.put(`/permissions/${encodeURIComponent(id)}`, policy);
   }
 
   // Library endpoints
@@ -152,9 +173,37 @@ class ApiClient {
     return response.data.history;
   }
 
+  async getDownloadHistoryPage(params: { limit: number; offset: number; search: string }): Promise<{ history: DownloadHistoryEntry[]; hasMore: boolean }> {
+    return (await this.client.get('/media/download-history', { params })).data;
+  }
+
+  async listPreparedDownloads(): Promise<PreparedDownload[]> {
+    return (await this.client.get('/downloads')).data.jobs;
+  }
+
   async getDownloadStats(): Promise<any> {
     const response = await this.client.get<{ stats: any }>('/media/download-stats');
     return response.data.stats;
+  }
+
+  async prepareDownload(input: StreamSelection & { ratingKey: string; partKey?: string; season?: boolean; quality: Exclude<DownloadQuality, 'original'> }): Promise<PreparedDownload> {
+    return (await this.client.post('/downloads', input)).data;
+  }
+
+  async getDownloadStreamOptions(params: { ratingKey: string; partKey?: string; season?: boolean; quality: Exclude<DownloadQuality, 'original'> }): Promise<DownloadStreamOptions> {
+    return (await this.client.get('/downloads/options', { params })).data;
+  }
+
+  async getPreparedDownload(id: string): Promise<PreparedDownload> {
+    return (await this.client.get(`/downloads/${id}`)).data;
+  }
+
+  async cancelPreparedDownload(id: string): Promise<void> {
+    await this.client.delete(`/downloads/${id}`);
+  }
+
+  async getDownloadTicket(id: string): Promise<string> {
+    return (await this.client.post(`/downloads/${id}/ticket`)).data.ticket;
   }
 
   getDownloadUrl(ratingKey: string, partKey: string): string {

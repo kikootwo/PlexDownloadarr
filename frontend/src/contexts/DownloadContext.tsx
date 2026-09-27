@@ -1,5 +1,7 @@
-import React, { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import React, { createContext, useContext, useState, useRef, useEffect, ReactNode } from 'react';
 import { api } from '../services/api';
+import { savePreparedFile } from '../services/nativeDownload';
+import { DownloadQuality, PreparationStage, StreamSelection } from '../types';
 
 interface Download {
   id: string;
@@ -8,14 +10,25 @@ interface Download {
   filename: string;
   title: string;
   progress: number;
-  status: 'downloading' | 'completed' | 'error';
+  startedAt: number;
+  preparationStage?: PreparationStage;
+  preparationProgress?: number | null;
+  status: 'preparing' | 'ready' | 'sending' | 'handedOff' | 'downloading' | 'completed' | 'error';
+  jobId?: string;
+  readyCount?: number;
+  fileCount?: number;
+  expiresAt?: number;
+  reused?: boolean;
+  audioLabel?: string;
+  subtitleLabel?: string;
   error?: string;
   isBulkDownload?: boolean; // True for season/album zips (no progress tracking)
 }
 
 interface DownloadContextType {
   downloads: Download[];
-  startDownload: (ratingKey: string, partKey: string, filename: string, title: string) => Promise<void>;
+  startDownload: (ratingKey: string, partKey: string, filename: string, title: string, quality?: DownloadQuality, selection?: StreamSelection) => Promise<void>;
+  savePreparedDownload: (id: string) => Promise<void>;
   removeDownload: (id: string) => void;
 }
 
@@ -35,6 +48,13 @@ interface DownloadProviderProps {
 
 export const DownloadProvider: React.FC<DownloadProviderProps> = ({ children }) => {
   const [downloads, setDownloads] = useState<Download[]>([]);
+  const preparations = useRef(new Map<string, { cancelled: boolean; discard?: boolean; jobId?: string; handedOff?: boolean; ready?: boolean; saving?: boolean }>());
+
+  useEffect(() => () => {
+    for (const item of preparations.current.values()) {
+      item.cancelled = true;
+    }
+  }, []);
 
   // Warn user before closing/refreshing if downloads are in progress
   useEffect(() => {
@@ -59,7 +79,9 @@ export const DownloadProvider: React.FC<DownloadProviderProps> = ({ children }) 
     ratingKey: string,
     partKey: string,
     filename: string,
-    title: string
+    title: string,
+    quality: DownloadQuality = 'original',
+    selection: StreamSelection = {}
   ): Promise<void> => {
     const downloadId = `${ratingKey}-${partKey}-${Date.now()}`;
 
@@ -74,11 +96,49 @@ export const DownloadProvider: React.FC<DownloadProviderProps> = ({ children }) 
       filename,
       title,
       progress: 0,
-      status: 'downloading',
+      startedAt: Date.now(),
+      status: quality === 'original' ? 'downloading' : 'preparing',
       isBulkDownload,
     };
 
     setDownloads((prev) => [...prev, newDownload]);
+
+    if (quality !== 'original') {
+      const preparation: { cancelled: boolean; discard?: boolean; jobId?: string; handedOff?: boolean; ready?: boolean; saving?: boolean } = { cancelled: false };
+      preparations.current.set(downloadId, preparation);
+      try {
+        let job = await api.prepareDownload({ ratingKey, quality, audio: selection.audio, subtitle: selection.subtitle,
+          ...(partKey.includes('/season/') ? { season: true } : { partKey }) });
+        preparation.jobId = job.id;
+        while (!preparation.cancelled) {
+          setDownloads(prev => prev.map(d => d.id === downloadId ? {
+            ...d, jobId: job.id, filename: job.filename,
+            status: job.state === 'sending' ? 'handedOff' : job.state,
+            readyCount: job.readyCount, fileCount: job.fileCount, error: job.error,
+            expiresAt: job.expiresAt, reused: job.reused ?? d.reused,
+            audioLabel: job.audioLabel, subtitleLabel: job.subtitleLabel,
+            preparationStage: job.stage || 'deciding', preparationProgress: job.progress ?? null,
+          } : d));
+          if (job.state === 'error') {
+            preparations.current.delete(downloadId);
+            return;
+          }
+          if (job.state === 'ready' || job.state === 'sending') {
+            preparation.ready = true;
+            preparation.handedOff = job.state === 'sending';
+            return;
+          }
+          await new Promise(resolve => setTimeout(resolve, 2500));
+          if (!preparation.cancelled) job = await api.getPreparedDownload(job.id);
+        }
+        if (preparation.discard) await api.cancelPreparedDownload(job.id).catch(() => undefined);
+      } catch (error: any) {
+        if (!preparation.cancelled) setDownloads(prev => prev.map(d => d.id === downloadId
+          ? { ...d, status: 'error', error: error.response?.data?.error || error.message || 'Preparation failed' } : d));
+        preparations.current.delete(downloadId);
+      }
+      return;
+    }
 
     try {
       // Check if partKey is already a full URL (for bulk downloads) or a path fragment
@@ -180,12 +240,42 @@ export const DownloadProvider: React.FC<DownloadProviderProps> = ({ children }) 
     }
   };
 
+  const savePreparedDownload = async (id: string) => {
+    const download = downloads.find(d => d.id === id);
+    const preparation = preparations.current.get(id);
+    if (!download?.jobId || !['ready', 'handedOff'].includes(download.status) ||
+        !preparation || preparation.cancelled || preparation.saving) return;
+    const previousStatus = download.status;
+    preparation.saving = true;
+    setDownloads(prev => prev.map(d => d.id === id ? { ...d, status: 'sending' } : d));
+    try {
+      if (!await savePreparedFile(download.jobId, () => preparation.cancelled)) return;
+      preparation.handedOff = true;
+      setDownloads(prev => prev.map(d => d.id === id ? { ...d, status: 'handedOff', error: undefined } : d));
+    } catch (error: any) {
+      const status = error.response?.status;
+      setDownloads(prev => prev.map(d => d.id === id ? { ...d,
+        status: status === 404 || status === 410 ? 'error' : previousStatus,
+        error: status === 409 ? 'A transfer is still running. Wait for it to finish or cancel it in your browser, then retry.'
+          : error.response?.data?.error || 'Could not start the download. Try again.' } : d));
+    } finally {
+      preparation.saving = false;
+    }
+  };
+
   const removeDownload = (id: string) => {
+    const preparation = preparations.current.get(id);
+    if (preparation) {
+      preparation.cancelled = true;
+      preparation.discard = !preparation.handedOff && !preparation.ready;
+      if (preparation.jobId && !preparation.handedOff && !preparation.ready) void api.cancelPreparedDownload(preparation.jobId).catch(() => undefined);
+      preparations.current.delete(id);
+    }
     setDownloads((prev) => prev.filter((d) => d.id !== id));
   };
 
   return (
-    <DownloadContext.Provider value={{ downloads, startDownload, removeDownload }}>
+    <DownloadContext.Provider value={{ downloads, startDownload, savePreparedDownload, removeDownload }}>
       {children}
     </DownloadContext.Provider>
   );

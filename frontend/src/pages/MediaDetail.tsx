@@ -3,9 +3,11 @@ import { useParams } from 'react-router-dom';
 import { Header } from '../components/Header';
 import { Sidebar } from '../components/Sidebar';
 import { api } from '../services/api';
-import { MediaItem } from '../types';
+import { MediaItem, DownloadQuality, DownloadPolicy, DownloadChoice } from '../types';
 import { useDownloads } from '../contexts/DownloadContext';
 import { useMobileMenu } from '../hooks/useMobileMenu';
+import { ProgressBar, preparationLabel } from '../components/PreparationProgress';
+import { DownloadOptionsDialog, DownloadTarget } from '../components/DownloadOptionsDialog';
 
 export const MediaDetail: React.FC = () => {
   const { ratingKey } = useParams<{ ratingKey: string }>();
@@ -18,7 +20,16 @@ export const MediaDetail: React.FC = () => {
   const [tracks, setTracks] = useState<MediaItem[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState('');
+  const [policy, setPolicy] = useState<DownloadPolicy | null>(null);
+  const [pendingDownload, setPendingDownload] = useState<DownloadTarget | null>(null);
+  const [quality, setQuality] = useState<DownloadQuality>(() => {
+    const saved = localStorage.getItem('downloadQuality');
+    return ['original', '720p-2', '720p-4', '1080p-8'].includes(saved || '') ? saved as DownloadQuality : 'original';
+  });
+  const videoQuality: DownloadQuality = media && ['movie', 'episode', 'season', 'show'].includes(media.type) ? quality : 'original';
 
+  const canDownload = !!policy?.enabled && policy.qualities.includes(videoQuality) &&
+    (policy.libraries === null || policy.libraries.includes(String(media?.librarySectionID || '')));
   useEffect(() => {
     if (ratingKey) {
       loadMediaDetails();
@@ -29,10 +40,13 @@ export const MediaDetail: React.FC = () => {
     if (!ratingKey) return;
 
     setIsLoading(true);
+    setPendingDownload(null);
     setError('');
 
     try {
-      const metadata = await api.getMediaMetadata(ratingKey);
+      const [metadata, rights] = await Promise.all([api.getMediaMetadata(ratingKey), api.getMyDownloadPolicy()]);
+      setPolicy(rights);
+      setQuality(current => rights.qualities.includes(current) ? current : rights.qualities[0] || 'original');
       setMedia(metadata);
 
       // If it's a TV show, load seasons
@@ -82,19 +96,38 @@ export const MediaDetail: React.FC = () => {
 
   // Helper function to check if a download is in progress for a given part
   const isDownloading = (partKey: string): boolean => {
-    return downloads.some(d => d.partKey === partKey && d.status === 'downloading');
+    return downloads.some(d => d.partKey === partKey && ['downloading', 'preparing', 'sending'].includes(d.status));
+  };
+
+  const downloadLabel = (partKey: string): string => {
+    const item = [...downloads].reverse().find(d => d.partKey === partKey);
+    if (item?.status === 'preparing') return item.preparationProgress != null
+      && ['processing', 'finalizing'].includes(item.preparationStage || '')
+      ? `${preparationLabel(item.preparationStage)} ${item.preparationProgress}%` : preparationLabel(item.preparationStage);
+    if (item?.status === 'ready') return 'Ready — save above';
+    if (item?.status === 'sending') return 'Starting…';
+    return `${item?.progress || 0}%`;
   };
 
   // Helper function to get download progress for a given part
-  const getDownloadProgress = (partKey: string): number => {
-    const download = downloads.find(d => d.partKey === partKey);
+  const getDownloadProgress = (partKey: string): number | null => {
+    const download = [...downloads].reverse().find(d => d.partKey === partKey);
+    if (download?.status === 'preparing') return download.preparationProgress || null;
+    if (download?.status === 'ready' || download?.status === 'sending') return 100;
     return download?.progress || 0;
   };
 
-  const handleDownload = async (itemRatingKey: string, partKey: string, filename: string, itemTitle: string, fileSize?: number) => {
+  const handleDownload = async (itemRatingKey: string, partKey: string, filename: string, itemTitle: string, fileSize?: number, choice?: DownloadChoice) => {
+    if (!canDownload) return;
+    if (!choice && media && ['movie', 'episode', 'season', 'show'].includes(media.type)) {
+      setPendingDownload({ ratingKey: itemRatingKey, partKey, filename, title: itemTitle, fileSize });
+      return;
+    }
+    const selectedQuality = choice?.quality || videoQuality;
+    if (!policy?.qualities.includes(selectedQuality)) return;
     // Check file size and warn if over 10GB
     const tenGB = 10737418240;
-    if (fileSize && fileSize > tenGB) {
+    if (selectedQuality === 'original' && fileSize && fileSize > tenGB) {
       const sizeGB = (fileSize / 1073741824).toFixed(2);
       const confirmed = window.confirm(
         `This file is ${sizeGB} GB. Large downloads may take a long time and use significant bandwidth.\n\nDo you want to continue?`
@@ -105,11 +138,23 @@ export const MediaDetail: React.FC = () => {
     }
 
     // Use the global download context with the specific item's rating key
-    await startDownload(itemRatingKey, partKey, filename, itemTitle);
+    await startDownload(itemRatingKey, partKey, filename, itemTitle, selectedQuality, choice);
   };
 
-  const handleSeasonDownload = async (seasonRatingKey: string, seasonTitle: string) => {
+  const handleSeasonDownload = async (seasonRatingKey: string, seasonTitle: string, choice?: DownloadChoice) => {
+    if (!canDownload) return;
+    if (!choice) {
+      setPendingDownload({ ratingKey: seasonRatingKey, partKey: api.getSeasonDownloadUrl(seasonRatingKey),
+        filename: `${seasonTitle}.zip`, title: seasonTitle, season: true });
+      return;
+    }
+    if (!policy?.qualities.includes(choice.quality)) return;
     try {
+      if (choice.quality !== 'original') {
+        await startDownload(seasonRatingKey, api.getSeasonDownloadUrl(seasonRatingKey),
+          `${seasonTitle}.zip`, `${seasonTitle} (Full Season)`, choice.quality, choice);
+        return;
+      }
       // Get size info first
       const sizeInfo = await api.getSeasonSize(seasonRatingKey);
 
@@ -137,6 +182,7 @@ export const MediaDetail: React.FC = () => {
   };
 
   const handleAlbumDownload = async (albumRatingKey: string, albumTitle: string) => {
+    if (!canDownload) return;
     try {
       // Get size info first
       const sizeInfo = await api.getAlbumSize(albumRatingKey);
@@ -212,6 +258,14 @@ export const MediaDetail: React.FC = () => {
 
   return (
     <div className="min-h-screen flex flex-col">
+      {pendingDownload && <DownloadOptionsDialog target={pendingDownload} initialQuality={quality}
+        allowedQualities={policy?.qualities || []} onClose={() => setPendingDownload(null)}
+        onConfirm={choice => {
+          const target = pendingDownload;
+          setPendingDownload(null); setQuality(choice.quality); localStorage.setItem('downloadQuality', choice.quality);
+          if (target.season) void handleSeasonDownload(target.ratingKey, target.title, choice);
+          else void handleDownload(target.ratingKey, target.partKey, target.filename, target.title, target.fileSize, choice);
+        }} />}
       <Header onMenuClick={toggleMobileMenu} />
       <div className="flex flex-1 overflow-hidden">
         <Sidebar isOpen={isMobileMenuOpen} onClose={closeMobileMenu} />
@@ -269,13 +323,14 @@ export const MediaDetail: React.FC = () => {
                   )}
 
                   {/* Download Options */}
+                  {!canDownload && <p className="text-amber-400 mt-4">Downloads are unavailable for this library or quality with your current permissions.</p>}
                   <div className="mt-4 md:mt-8">
                     <div className="flex items-center justify-between mb-4">
                       <h2 className="text-xl md:text-2xl font-semibold">Download</h2>
                       {media.type === 'album' && tracks.length > 0 && (
                         <button
                           onClick={() => handleAlbumDownload(ratingKey!, media.title)}
-                          disabled={isDownloading(api.getAlbumDownloadUrl(ratingKey!))}
+                          disabled={!canDownload || isDownloading(api.getAlbumDownloadUrl(ratingKey!))}
                           className="btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
                           title="Download entire album as ZIP"
                         >
@@ -321,19 +376,16 @@ export const MediaDetail: React.FC = () => {
                                         track.Media![0].Part[0].size
                                       )
                                     }
-                                    disabled={isDownloading(track.Media![0].Part[0].key)}
+                                    disabled={!canDownload || isDownloading(track.Media![0].Part[0].key)}
                                     className="btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
                                   >
                                     {isDownloading(track.Media![0].Part[0].key)
-                                      ? `${getDownloadProgress(track.Media![0].Part[0].key)}%`
+                                      ? downloadLabel(track.Media![0].Part[0].key)
                                       : 'Download'}
                                   </button>
                                   {isDownloading(track.Media![0].Part[0].key) && (
                                     <div className="w-32 h-2 bg-dark-200 rounded-full overflow-hidden">
-                                      <div
-                                        className="h-full bg-gradient-to-r from-primary-500 to-primary-400 transition-all duration-300 ease-out"
-                                        style={{ width: `${getDownloadProgress(track.Media![0].Part[0].key)}%` }}
-                                      />
+                                      <ProgressBar progress={getDownloadProgress(track.Media![0].Part[0].key)} label="Download preparation" />
                                     </div>
                                   )}
                                 </div>
@@ -383,19 +435,16 @@ export const MediaDetail: React.FC = () => {
                                         episode.Media![0].Part[0].size
                                       )
                                     }
-                                    disabled={isDownloading(episode.Media![0].Part[0].key)}
+                                    disabled={!canDownload || isDownloading(episode.Media![0].Part[0].key)}
                                     className="btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
                                   >
                                     {isDownloading(episode.Media![0].Part[0].key)
-                                      ? `${getDownloadProgress(episode.Media![0].Part[0].key)}%`
+                                      ? downloadLabel(episode.Media![0].Part[0].key)
                                       : 'Download'}
                                   </button>
                                   {isDownloading(episode.Media![0].Part[0].key) && (
                                     <div className="w-32 h-2 bg-dark-200 rounded-full overflow-hidden">
-                                      <div
-                                        className="h-full bg-gradient-to-r from-primary-500 to-primary-400 transition-all duration-300 ease-out"
-                                        style={{ width: `${getDownloadProgress(episode.Media![0].Part[0].key)}%` }}
-                                      />
+                                      <ProgressBar progress={getDownloadProgress(episode.Media![0].Part[0].key)} label="Download preparation" />
                                     </div>
                                   )}
                                 </div>
@@ -441,12 +490,12 @@ export const MediaDetail: React.FC = () => {
                                     e.stopPropagation();
                                     handleSeasonDownload(season.ratingKey, season.title);
                                   }}
-                                  disabled={isDownloading(api.getSeasonDownloadUrl(season.ratingKey))}
+                                  disabled={!canDownload || isDownloading(api.getSeasonDownloadUrl(season.ratingKey))}
                                   className="btn-primary ml-2 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap text-sm md:text-base px-3 md:px-4 py-2"
                                   title="Download entire season as ZIP"
                                 >
                                   {isDownloading(api.getSeasonDownloadUrl(season.ratingKey))
-                                    ? '⏳ Zipping...'
+                                    ? downloadLabel(api.getSeasonDownloadUrl(season.ratingKey))
                                     : '📦 Season'}
                                 </button>
                               </div>
@@ -489,19 +538,16 @@ export const MediaDetail: React.FC = () => {
                                                   episode.Media![0].Part[0].size
                                                 )
                                               }
-                                              disabled={isDownloading(episode.Media![0].Part[0].key)}
+                                              disabled={!canDownload || isDownloading(episode.Media![0].Part[0].key)}
                                               className="btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
                                             >
                                               {isDownloading(episode.Media![0].Part[0].key)
-                                                ? `${getDownloadProgress(episode.Media![0].Part[0].key)}%`
+                                                ? downloadLabel(episode.Media![0].Part[0].key)
                                                 : 'Download'}
                                             </button>
                                             {isDownloading(episode.Media![0].Part[0].key) && (
                                               <div className="w-32 h-2 bg-dark-200 rounded-full overflow-hidden">
-                                                <div
-                                                  className="h-full bg-gradient-to-r from-primary-500 to-primary-400 transition-all duration-300 ease-out"
-                                                  style={{ width: `${getDownloadProgress(episode.Media![0].Part[0].key)}%` }}
-                                                />
+                                                <ProgressBar progress={getDownloadProgress(episode.Media![0].Part[0].key)} label="Download preparation" />
                                               </div>
                                             )}
                                           </div>
@@ -549,19 +595,16 @@ export const MediaDetail: React.FC = () => {
                                           part.size
                                         )
                                       }
-                                      disabled={isDownloading(part.key)}
+                                      disabled={!canDownload || isDownloading(part.key)}
                                       className="btn-primary disabled:opacity-50 disabled:cursor-not-allowed"
                                     >
                                       {isDownloading(part.key)
-                                        ? `${getDownloadProgress(part.key)}%`
+                                        ? downloadLabel(part.key)
                                         : 'Download'}
                                     </button>
                                     {isDownloading(part.key) && (
                                       <div className="w-32 h-2 bg-dark-200 rounded-full overflow-hidden">
-                                        <div
-                                          className="h-full bg-gradient-to-r from-primary-500 to-primary-400 transition-all duration-300 ease-out"
-                                          style={{ width: `${getDownloadProgress(part.key)}%` }}
-                                        />
+                                        <ProgressBar progress={getDownloadProgress(part.key)} label="Download preparation" />
                                       </div>
                                     )}
                                   </div>
